@@ -71,3 +71,12 @@ recoverable at `scrape_pending`.
 
 An HTTP success or scrape response is not completion. The next stage starts
 only after the sidecar evidence validator returns complete and safe.
+
+V5 keeps the established Chinese series directory for a matching TMDB show and
+season when the subscription name changes. Original titles remain available
+for source matching. For a fallback translation, V5 reads TMDB's `zh-CN`
+entry through the existing TMDB bootstrap credentials. It checks the NFO
+identity before updating a display title. A Japanese or generic episode name
+without a confirmed Chinese title stays pending. Publication checks the
+corresponding Emby item and its parent series against the resulting NFO
+titles.

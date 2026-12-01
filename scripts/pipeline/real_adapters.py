@@ -36,6 +36,7 @@ from .adapters import (Cloud115Adapter, EmbyAdapter, LitePanAdapter,
                        _library_location_values,
                        _validate_emby_item_contract, find_episode_match)
 from .diagnostics import request_timeout, stage
+from .chinese_titles import chinese_title
 from .http import HttpError, JsonHttpClient, RetryPolicy
 from .parsers import FeedFormatError, SourceItem, normalize_infohash, parse_feed
 from .paths import PathMappingError, _remote_file_id_token, _safe_basename
@@ -317,6 +318,11 @@ class KissSubSourceProvider:
 
     def __init__(self, fetcher: KissSubFetcher):
         self.fetcher = fetcher
+
+    def release_container(self, torrent_url: str, infohash: str) -> str:
+        from .torrent_container import kisssub_mkv_evidence
+
+        return kisssub_mkv_evidence(self.fetcher.base, torrent_url, infohash, self.fetcher.timeout)
 
     def discover(self, subscription: Any, window: Any = None) -> list[SourceItem]:
         keyword = str(getattr(subscription, "work", "") or "").strip()
@@ -927,6 +933,66 @@ class EmbyClient(EmbyAdapter):
         if st not in (200, 204):
             raise RuntimeError(f"refresh HTTP {st}")
         return {"accepted": True}
+
+    def reconcile_chinese_titles(
+        self, item: Mapping[str, Any], path: str, media_id: str, titles: tuple[str, str],
+    ) -> None:
+        """Update the exact episode and its verified parent from localized NFO titles."""
+        series_title, episode_title = titles
+        if not chinese_title(series_title) or not chinese_title(episode_title, episode=True):
+            raise ValueError("invalid localized titles")
+        episode_id = _safe_emby_segment(item.get("Id"))
+        series_id = _safe_emby_segment(item.get("SeriesId"))
+        status, users = self._request("GET", "/emby/Users")
+        if status != 200 or not isinstance(users, list):
+            raise EmbyInventoryError("Emby metadata administrator unavailable")
+        admins = sorted(str(user["Id"]) for user in users
+                        if isinstance(user, Mapping) and user.get("Id")
+                        and isinstance(user.get("Policy"), Mapping)
+                        and user["Policy"].get("IsAdministrator") is True
+                        and user["Policy"].get("IsDisabled") is not True)
+        if not admins:
+            raise EmbyInventoryError("Emby metadata administrator unavailable")
+        user_id = _safe_emby_segment(admins[0])
+
+        def read(ident):
+            status, value = self._request("GET", f"/emby/Users/{user_id}/Items/{ident}")
+            if status != 200 or not isinstance(value, Mapping) or str(value.get("Id")) != ident:
+                raise EmbyInventoryError("Emby metadata item unavailable")
+            return value
+
+        episode, series = read(episode_id), read(series_id)
+        providers = series.get("ProviderIds") or {}
+        series_path = posixpath.dirname(posixpath.dirname(path))
+        if (episode.get("Type") != "Episode" or episode.get("Path") != path
+                or str(episode.get("SeriesId")) != series_id
+                or episode.get("IndexNumber") != item.get("IndexNumber")
+                or episode.get("ParentIndexNumber") != item.get("ParentIndexNumber")
+                or episode.get("ProviderIds") != item.get("ProviderIds")
+                or series.get("Type") != "Series" or series.get("Path") != series_path
+                or str(providers.get("Tmdb", providers.get("tmdb", ""))) != media_id):
+            raise EmbyInventoryError("Emby title update identity changed")
+
+        for current, title in ((series, series_title), (episode, episode_title)):
+            if current.get("Name") == title:
+                continue
+            ident = _safe_emby_segment(current["Id"])
+            status, _ = _http_json(
+                "POST", f"{self.base}/emby/Items/{ident}",
+                body={**current, "Name": title}, headers={"X-Emby-Token": self.api_key},
+                timeout=self.timeout, retry_policy=self.retry_policy, secrets=(self.api_key,),
+            )
+            saved = read(ident) if status in (200, 204) else {}
+            if saved.get("Name") != title or saved.get("Path") != current.get("Path"):
+                raise EmbyInventoryError("Emby localized title readback failed")
+        if item.get("SeriesName") != series_title:
+            status, _ = self._request("POST", f"/emby/Items/{episode_id}/Refresh", params={
+                "Recursive": "false", "MetadataRefreshMode": "FullRefresh",
+                "ImageRefreshMode": "Default", "ReplaceAllMetadata": "false",
+                "ReplaceAllImages": "false",
+            })
+            if status not in (200, 204):
+                raise EmbyInventoryError("Emby localized title refresh rejected")
 
     def list_libraries(self) -> list[Dict[str, Any]]:
         st, data = self._request("GET", "/emby/Library/VirtualFolders")

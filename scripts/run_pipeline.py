@@ -124,6 +124,9 @@ class _ReadOnlyStore:
     def subscriptions(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM subscriptions ORDER BY id")
 
+    def get_candidates(self, episode_id: int) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM candidates WHERE episode_id=? ORDER BY id", (episode_id,))
+
     def list_open_reviews(self) -> list[dict[str, Any]]:
         return self._rows(
             """SELECT * FROM episodes_v5
@@ -523,9 +526,11 @@ def _build_stage_services(
 
     from pipeline.media_inventory import prove_submission_inventory
     from pipeline.candidates import CandidateSelector, SubmissionBudget
+    from pipeline.chinese_titles import ChineseTitles
     from pipeline.discovery import DiscoveryService
     from pipeline.evidence import SidecarEvidence
     from pipeline.organizer import Organizer
+    from pipeline.video import VideoPolicy, VideoSelector
     from pipeline.services import (
         DownloadService,
         LibraryService,
@@ -541,7 +546,7 @@ def _build_stage_services(
     # wide backlog cannot starve its tail.
     throttle_state = throttle_state if throttle_state is not None else CloudThrottleState()
     rotation_seed = int(dt.datetime.now(dt.timezone.utc).timestamp()) // 600
-    selector = CandidateSelector(store, scoring=config.scoring)
+    selector = CandidateSelector(store, scoring=config.scoring, simplified_only=True, mkv_only=True)
     target_directory = str(
         getattr(cloud, "target_directory_id", "") or _cloud_root_directory_id()
     )
@@ -554,6 +559,7 @@ def _build_stage_services(
     raw_output_root = raw_output_root or config.paths.litepan_output_root
     task_output_root = config.runtime.litepan_task_output_root or raw_output_root
     files = config.paths.litepan_output_root
+    chinese_titles = ChineseTitles(config.paths.state_directory, files)
     return {
         "discovery": DiscoveryService(
             store,
@@ -561,6 +567,9 @@ def _build_stage_services(
             providers,
             config=config,
             secrets=secrets,
+            simplified_only=True,
+            mkv_only=True,
+            chinese_titles=chinese_titles,
         ),
         "candidate_selector": selector,
         "download": DownloadService(
@@ -574,6 +583,9 @@ def _build_stage_services(
             cloud_check_budget=config.limits.max_cloud_checks_per_run,
             throttle_state=throttle_state,
             rotation_seed=rotation_seed,
+            simplified_only=True,
+            mkv_only=True,
+            video_selector=VideoSelector(VideoPolicy(supported_extensions={".mkv"})),
             pre_submit_inventory=lambda row: prove_submission_inventory(
                 row, config=config, cloud=cloud, emby=emby, store=store,
             ),
@@ -611,6 +623,7 @@ def _build_stage_services(
             secrets=secrets,
             retry_policy=retry,
             retry_random=retry_random,
+            chinese_titles=chinese_titles,
         ),
         "library": LibraryService(
             store,
@@ -622,6 +635,7 @@ def _build_stage_services(
             secrets=secrets,
             retry_policy=retry,
             retry_random=retry_random,
+            chinese_titles=chinese_titles,
         ),
     }
 
@@ -1263,7 +1277,7 @@ def _dry_run_details(plan: Any, secrets: tuple[str, ...]) -> dict[str, Any]:
         row = decision.to_mapping()
         item = {key: text(row.get(key)) for key in (
             "subscription_id", "media_source", "media_id", "work", "season", "episode",
-            "episode_end", "provider", "title", "language", "release_group", "resolution",
+            "episode_end", "provider", "title", "language", "container", "release_group", "resolution",
             "collection", "decision", "reason", "season_air_date",
         )}
         item["infohash_sha256"] = hashlib.sha256(str(row.get("infohash") or "").encode()).hexdigest()
@@ -1279,28 +1293,30 @@ def _dry_run_details(plan: Any, secrets: tuple[str, ...]) -> dict[str, Any]:
 
 
 def cmd_dry_run(args: argparse.Namespace) -> int:
+    from pipeline.chinese_titles import ChineseTitles
+
     with stage("config"):
         _raw, config = _config_mapping(args.config)
     window = _window(args, config)
     with stage("runtime"):
         runtime = build_runtime(config, writable=False)
     guard = build_discovery_guard(_raw)
-    snapshots = ()
-    if guard is not None or window.get("auto_backfill"):
+    store = None
+    try:
         with stage("state.snapshot"):
             store = _open_readonly(config)
-            try:
-                if guard is not None:
-                    guard.bind(store.all_episodes() if store is not None else [])
-                snapshots = tuple(store.subscriptions()) if store is not None else ()
-            finally:
-                _close_store(store)
-    discovery = DiscoveryService(
-        None, runtime.moviepilot, runtime.providers, config=config,
-        secrets=_secret_values(config), guard=guard, subscription_snapshots=snapshots,
-    )
-    with stage("discovery"):
-        plan = discovery.prepare(window, read_only=True)
+            snapshots = tuple(store.subscriptions()) if store is not None else ()
+        discovery = DiscoveryService(
+            store, runtime.moviepilot, runtime.providers, config=config,
+            secrets=_secret_values(config), guard=guard, subscription_snapshots=snapshots,
+            simplified_only=True,
+            mkv_only=True,
+            chinese_titles=ChineseTitles(config.paths.state_directory, config.paths.litepan_output_root),
+        )
+        with stage("discovery"):
+            plan = discovery.prepare(window, read_only=True)
+    finally:
+        _close_store(store)
     summary = dict(plan.summary)
     report = {
         "command": "dry-run",
@@ -1781,12 +1797,17 @@ def _execute_run_locked(args, raw_config, config, window, scope):
         runtime.candidate_selector = runtime.services["candidate_selector"]
         discovery = runtime.services.get("discovery")
         if discovery is None:
+            from pipeline.chinese_titles import ChineseTitles
+
             discovery = DiscoveryService(
                 store,
                 runtime.moviepilot,
                 runtime.providers,
                 config=config,
                 secrets=_secret_values(config),
+                simplified_only=True,
+                mkv_only=True,
+                chinese_titles=ChineseTitles(config.paths.state_directory, config.paths.litepan_output_root),
             )
         guard = build_discovery_guard(raw_config)
         if guard is not None:

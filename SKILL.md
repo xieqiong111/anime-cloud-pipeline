@@ -87,6 +87,11 @@ missing library episode; actual submission still requires complete inventories.
 
 ## Main flow and safety
 
+Accept only MKV releases with declared Simplified Chinese subtitles. Releases
+with both Simplified and Traditional Chinese subtitles are eligible. Recheck
+the container evidence before submission and require a downloaded `.mkv`
+video before selecting it for publication.
+
 The normal `dry-run`, `run`, and `run --resume-only` scope is the current
 calendar quarter in `schedule.timezone`. Only subscriptions with a verified
 TMDB season air date in that quarter are eligible. Older or undated pending
@@ -113,6 +118,14 @@ when the episode NFO and every other required sidecar are already verified; the
 result records reason `complete_without_episode_image` and
 `optional_missing: ["episode_image"]`. Scrapers can emit no still for a
 just-aired episode, and an image-only gap must not hold the library edge.
+
+For the same TMDB show and season, discovery reuses the established Chinese
+series name. Keep a Japanese subscription name only as a search alias.
+Verify the show and episode NFO identities before setting display titles.
+Use the canonical Chinese series name and an available TMDB Mainland Chinese
+episode translation when the scraper did not provide a Chinese episode title.
+Missing localized titles stay pending. Emby must return the same titles at the
+verified episode path before the episode is accepted as ready.
 
 Stills are backfilled one day after airing. At the end of every `run`, missing `<stem>.jpg` files of `library_ready` episodes are fetched from TMDB using the deployment secret `config/bootstrap-secrets/tmdb.json` (`api_key`, optional `proxy`). Only episodes whose `air_date` is earlier than the current Asia/Shanghai date are touched; existing images are never overwritten, at most 20 episodes per run, and any failure leaves the run result unchanged.
 

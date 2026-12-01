@@ -692,12 +692,12 @@ class RuntimeIntegrationTests(unittest.TestCase):
         class SubscriptionMoviePilot(_PortFake):
             def list_subscriptions(self):
                 return [{
-                    "id": "sub-1", "name": "Show", "tmdbid": "1", "season": 1,
+                    "id": "sub-1", "name": "测试动画", "tmdbid": "1", "season": 1,
                     "tmdb_season_air_date": _current_quarter() + "-03",
                 }]
 
         rss = """<?xml version="1.0"?><rss><channel><item>
-        <title>[Group] Show S01E01 1080p</title>
+        <title>[Group] 测试动画 S01E01 1080p [CHS] [MKV]</title>
         <link>https://source.invalid/show-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.html</link>
         <enclosure url="https://source.invalid/show.torrent" />
         </item></channel></rss>"""

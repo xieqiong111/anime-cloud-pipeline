@@ -35,7 +35,7 @@ SPECIAL = {"uncertain", "needs_review", "blocked_auth", "failed_retryable", "fai
 _SAFE_CANDIDATE_TRAITS = (
     "media_source", "media_id", "season", "episode", "episode_end",
     "release_group", "resolution", "quality", "language", "languages",
-    "subtitle_language", "collection", "is_collection", "media_type",
+    "subtitle_language", "container", "collection", "is_collection", "media_type",
     "content_type", "marker", "media_marker", "decision", "decision_reason",
     "reason", "published", "score_components", "score_matches", "score_total",
 )

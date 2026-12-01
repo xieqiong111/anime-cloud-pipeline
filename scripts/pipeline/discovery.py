@@ -19,8 +19,9 @@ from typing import Any, Iterable, Optional
 from zoneinfo import ZoneInfo
 
 from .adapters import FakeSourceProvider, MoviePilotAdapter
-from .candidates import CandidateSelector
-from .models import EpisodeKey, Subscription
+from .anime_guard import DUPLICATE_OWNED, TMDB_MEDIA_SOURCES
+from .candidates import CandidateSelector, release_policy_exclusion, subtitle_language_evidence
+from .models import EpisodeKey, EpisodeStatus, Subscription
 from .parsers import SourceItem, is_non_episode_media, parse_season_episode
 from .paths import SeasonRoutingError, season_label_from_air_date
 from .security import sanitize_text
@@ -92,6 +93,7 @@ class CandidateDecision:
     decision: str = "candidate"
     reason: str = ""
     season_air_date: str = ""
+    container: str = ""
 
     @property
     def episode_key(self) -> EpisodeKey | None:
@@ -112,6 +114,7 @@ class CandidateDecision:
             "episode": self.episode,
             "episode_end": self.episode_end,
             "language": self.language,
+            "container": self.container,
             "release_group": self.release_group,
             "resolution": self.resolution,
             "collection": self.collection,
@@ -192,6 +195,9 @@ class DiscoveryService:
         secrets: Iterable[Any] = (),
         guard: Any = None,
         subscription_snapshots: Iterable[Any] = (),
+        simplified_only: bool = False,
+        mkv_only: bool = False,
+        chinese_titles: Any = None,
     ) -> None:
         self.store = store
         self.moviepilot = moviepilot
@@ -203,13 +209,18 @@ class DiscoveryService:
         # download (anime genre gate + legacy/TMDB identity dedup).
         self.guard = guard
         self.subscription_snapshots = tuple(subscription_snapshots)
+        self.simplified_only = simplified_only
+        self.mkv_only = mkv_only
+        self.chinese_titles = chinese_titles
+        self._awaiting_eligible_source: set[EpisodeKey] = set()
+        self._container_evidence: dict[str, str] = {}
         self._history_progress: dict[tuple, dict] = {}
         self._history_sequence = 0
 
     def prepare(self, window: Any = None, read_only: bool = False) -> DiscoveryPlan:
         """Fetch, normalize, and optionally persist one discovery snapshot.
 
-        Read-only mode never touches ``store``.  In write mode each successful
+        Read-only mode never writes to ``store``.  In write mode each successful
         subscription is persisted independently, so a later provider failure
         cannot roll back or erase earlier state.
         """
@@ -253,6 +264,7 @@ class DiscoveryService:
             return self._plan(window, subscriptions, decisions, errors, exclusions)
 
         self._load_history_progress(read_only)
+        self._container_evidence.clear()
         if isinstance(window, Mapping) and window.get("auto_backfill"):
             raw_subscriptions = sorted(raw_subscriptions, key=self._history_priority)
 
@@ -333,6 +345,12 @@ class DiscoveryService:
                     exclusions.append(DiscoveryExclusion(identifier, "outside_current_quarter"))
                     continue
 
+            if self.chinese_titles is not None:
+                subscription = self.chinese_titles.subscription(subscription, self.store)
+                if subscription is None:
+                    exclusions.append(DiscoveryExclusion(identifier, "chinese_work_title_unavailable"))
+                    continue
+
             aired = None
             if isinstance(window, Mapping) and window.get("auto_backfill"):
                 try:
@@ -366,7 +384,7 @@ class DiscoveryService:
                             continue
                         try:
                             decision = self._normalize_decision(
-                                subscription, source_result, provider_name
+                                subscription, source_result, provider_name, provider=provider,
                             )
                         except Exception as exc:
                             errors.append(
@@ -387,6 +405,11 @@ class DiscoveryService:
                             continue
                         if self.guard is not None:
                             duplicate = self.guard.decision_exclusion(decision)
+                            if (
+                                duplicate == DUPLICATE_OWNED
+                                and decision.episode_key in self._awaiting_eligible_source
+                            ):
+                                duplicate = None
                             if duplicate is not None:
                                 exclusions.append(
                                     DiscoveryExclusion(
@@ -478,7 +501,9 @@ class DiscoveryService:
             if not source_result_in_window(subscription, result, window):
                 continue
             try:
-                decision = self._normalize_decision(subscription, result, self._provider_name(provider))
+                decision = self._normalize_decision(
+                    subscription, result, self._provider_name(provider), provider=provider,
+                )
             except Exception:
                 continue
             if decision.decision == "candidate" and self._decision_is_aired(decision, aired):
@@ -489,7 +514,9 @@ class DiscoveryService:
         # rows resume via the unchanged runner rather than creating another job.
         context = getattr(self.guard, "context", None)
         for media_id, season, episode in getattr(context, "owned", {}):
-            if media_id == subscription.media_id and season == subscription.season:
+            if (media_id == subscription.media_id and season == subscription.season
+                    and EpisodeKey(subscription.media_source, media_id, season, episode)
+                    not in self._awaiting_eligible_source):
                 covered.add(episode)
         missing_sources = sorted(aired - covered)
         if not missing_sources:
@@ -530,7 +557,7 @@ class DiscoveryService:
                 if not source_result_in_window(subscription, result, scope):
                     continue
                 try:
-                    decision = self._normalize_decision(subscription, result, provider_name)
+                    decision = self._normalize_decision(subscription, result, provider_name, provider=provider)
                 except Exception as exc:
                     errors.append(DiscoveryError(
                         _text(subscription.subscription_id, self.secrets),
@@ -599,7 +626,26 @@ class DiscoveryService:
                 rows = list(reader())
             except Exception:
                 rows = []
-        self.guard.bind(rows)
+        context = self.guard.bind(rows)
+        self._awaiting_eligible_source.clear()
+        if not (self.simplified_only or self.mkv_only):
+            return
+        unsubmitted = {
+            row["id"] for row in rows
+            if row.get("status") == EpisodeStatus.DISCOVERED.value
+            and not row.get("submit_count") and not row.get("remote_task_id")
+        }
+        # Keep the ownership record. Only permit another source for the same
+        # canonical episode when its current candidates cannot be downloaded.
+        get_candidates = getattr(self.store, "get_candidates", None)
+        if callable(get_candidates):
+            self._awaiting_eligible_source.update(
+                EpisodeKey(source, *identity)
+                for identity, (row_id, source) in context.owned.items()
+                if row_id in unsubmitted and source in TMDB_MEDIA_SOURCES
+                and all(release_policy_exclusion(item, simplified_only=self.simplified_only, mkv_only=self.mkv_only)
+                        for item in get_candidates(row_id))
+            )
 
     def _assert_guard_write_allowed(self, raw_subscriptions: list, window: Any) -> None:
         """Fail a full discovery closed *before* any row is persisted."""
@@ -710,7 +756,7 @@ class DiscoveryService:
             for field in (
                 "subscription_id", "media_source", "media_id", "work", "infohash",
                 "title", "provider", "source_id", "source_url", "torrent_url", "published",
-                "language", "release_group", "resolution", "season_air_date",
+                "language", "release_group", "resolution", "season_air_date", "container",
             )
         })
 
@@ -790,6 +836,7 @@ class DiscoveryService:
                     "episode": decision.episode,
                     "episode_end": decision.episode_end,
                     "language": decision.language,
+                    "container": decision.container,
                     "release_group": decision.release_group,
                     "resolution": decision.resolution,
                     "collection": decision.collection,
@@ -821,6 +868,8 @@ class DiscoveryService:
         subscription: Subscription,
         source_result: Any,
         provider_name: str,
+        *,
+        provider: Any = None,
     ) -> CandidateDecision:
         values = self._source_values(source_result)
         raw_title = _plain_text(values.get("title") or values.get("name"))
@@ -911,6 +960,25 @@ class DiscoveryService:
         elif not _matches_work(raw_title, subscription):
             decision, reason = "excluded", "work_mismatch"
 
+        language = _plain_text(
+            values.get("language") or values.get("languages") or values.get("subtitle_language")
+        )
+        if self.simplified_only and decision == "candidate":
+            language = subtitle_language_evidence(values)
+        container = _plain_text(values.get("container") or values.get("file_format") or values.get("format"))
+        if decision == "candidate":
+            policy_exclusion = release_policy_exclusion(
+                {**values, "title": raw_title},
+                simplified_only=self.simplified_only, mkv_only=self.mkv_only,
+            )
+            if policy_exclusion == "mkv_container_unconfirmed":
+                key = EpisodeKey(subscription.media_source, subscription.media_id, season, episode)
+                if self._verified_mkv(provider, key, infohash, _plain_text(values.get("torrent_url"))):
+                    container = "mkv"
+                    policy_exclusion = ""
+            if policy_exclusion:
+                decision, reason = "excluded", policy_exclusion
+
         return CandidateDecision(
             subscription_id=subscription.subscription_id,
             media_source=subscription.media_source,
@@ -926,11 +994,7 @@ class DiscoveryService:
             source_url=_plain_text(values.get("source_url") or values.get("link")),
             torrent_url=_plain_text(values.get("torrent_url")),
             published=_plain_text(values.get("published")),
-            language=_plain_text(
-                values.get("language")
-                or values.get("languages")
-                or values.get("subtitle_language")
-            ),
+            language=language,
             release_group=_plain_text(
                 values.get("release_group")
                 or values.get("group")
@@ -951,7 +1015,22 @@ class DiscoveryService:
             decision=decision,
             reason=reason,
             season_air_date=subscription.season_air_date,
+            container=container,
         )
+
+    def _verified_mkv(self, provider: Any, key: EpisodeKey, infohash: str, torrent_url: str) -> bool:
+        reader = getattr(provider, "release_container", None)
+        if not callable(reader) or not torrent_url:
+            return False
+        context = getattr(self.guard, "context", None)
+        if (key.media_id, key.season, key.episode) in getattr(context, "owned", {}) and key not in self._awaiting_eligible_source:
+            return False
+        if infohash not in self._container_evidence:
+            limit = getattr(getattr(self.config, "limits", None), "max_reconcile_batch", 5)
+            if len(self._container_evidence) >= limit:
+                return False
+            self._container_evidence[infohash] = reader(torrent_url, infohash)
+        return self._container_evidence[infohash] == "mkv"
 
     @staticmethod
     def _source_values(source_result: Any) -> dict[str, Any]:

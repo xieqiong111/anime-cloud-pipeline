@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import unquote, urlsplit
 
 from .adapters import EmbyInventoryError, RemoteInventoryIncomplete, RemoteRateLimited
+from .candidates import release_policy_exclusion
 from .evidence import EvidenceResult, SidecarEvidence, StrmEvidence
 from .http import retry_delay
 from .media_inventory import (
@@ -368,6 +369,8 @@ class DownloadService:
         throttle_state: CloudThrottleState | None = None,
         rotation_seed: int = 0,
         pre_submit_inventory: Callable[[Mapping[str, Any]], Any] | None = None,
+        simplified_only: bool = False,
+        mkv_only: bool = False,
     ) -> None:
         if budget is None:
             raise ValueError("download budget is required")
@@ -381,6 +384,8 @@ class DownloadService:
         self.throttle_state = throttle_state or CloudThrottleState()
         self.rotation_seed = rotation_seed
         self.pre_submit_inventory = pre_submit_inventory
+        self.simplified_only = simplified_only
+        self.mkv_only = mkv_only
         self.backfill_scope = None
         # Cloud reads this run actually issued (passed the budget gate) —
         # surfaced in the run summary so pacing is auditable.
@@ -522,8 +527,25 @@ class DownloadService:
                 return ServiceResult(
                     _status(row), detail={"reason": "download_already_reconciled"}
                 )
-        attempted = self._submission_attempted(episode_id, row)
-        infohash = _download_infohash(self.store, row)
+        attempted = bool(row.get("remote_task_id")) or self._submission_attempted(episode_id, row)
+        if (self.simplified_only or self.mkv_only) and not attempted:
+            candidate = _selected_download_candidate(self.store, row)
+            reason = release_policy_exclusion(candidate, simplified_only=self.simplified_only, mkv_only=self.mkv_only)
+            if reason:
+                detail = {"reason": "selection_required", "subreason": reason}
+                if _transition_if_current(
+                    self.store, episode_id, EpisodeStatus.DOWNLOAD_PENDING.value,
+                    EpisodeStatus.DISCOVERED.value, detail,
+                    secrets=self.secrets,
+                ):
+                    return ServiceResult(EpisodeStatus.DISCOVERED.value, detail=detail)
+                return ServiceResult(
+                    _status(self.store.get_episode(episode_id) or row),
+                    detail={"reason": "download_already_reconciled"},
+                )
+            infohash = str(candidate.get("infohash") or "").strip().lower()
+        else:
+            infohash = _download_infohash(self.store, row)
         if not infohash:
             detail = {"reason": "download_identity_missing"}
             pending_status = _retry_pending(
@@ -1350,6 +1372,7 @@ class MetadataService:
         retry_jitter_seconds: float = 0.0,
         retry_random: Callable[[], float] | None = None,
         secrets: Iterable[Any] = (),
+        chinese_titles: Any = None,
     ) -> None:
         if max_polls is not None:
             poll_attempts = max_polls
@@ -1378,6 +1401,7 @@ class MetadataService:
         self.retry_max_attempts = self.retry.max_attempts
         self.retry_jitter_seconds = self.retry.jitter_seconds
         self.secrets = tuple(secrets)
+        self.chinese_titles = chinese_titles
 
     def advance(self, episode: Any) -> ServiceResult:
         row = _with_retry_settings(_episode_row(self.store, episode), self.retry)
@@ -1434,19 +1458,7 @@ class MetadataService:
                 review_reason=initial.review_reason,
             )
         if initial.ok:
-            _transition_ready(
-                self.store, episode_id, EpisodeStatus.METADATA_READY.value,
-                initial.detail,
-                extra={
-                    "retry_count": 0,
-                    "next_retry_at": None,
-                    "last_error": "",
-                    "strm_path": strm_path,
-                },
-                secrets=self.secrets,
-            )
-            return ServiceResult(EpisodeStatus.METADATA_READY.value,
-                                 evidence=initial, detail=initial.detail)
+            return self._accept_metadata(row, strm_path, initial)
 
         if _not_due(row, self.now()):
             return ServiceResult(
@@ -1549,18 +1561,9 @@ class MetadataService:
                     poll_calls=polls,
                 )
             if latest.ok:
-                _transition_ready(
-                    self.store, episode_id, EpisodeStatus.METADATA_READY.value,
-                    latest.detail,
-                    extra={
-                        "retry_count": 0,
-                        "next_retry_at": None,
-                        "last_error": "",
-                    }, secrets=self.secrets,
+                return self._accept_metadata(
+                    row, strm_path, latest, scrape_calls=scrape_calls, poll_calls=polls,
                 )
-                return ServiceResult(EpisodeStatus.METADATA_READY.value,
-                                     evidence=latest, detail=latest.detail,
-                                     scrape_calls=scrape_calls, poll_calls=polls)
 
         detail = {
             "reason": "sidecar_evidence_incomplete",
@@ -1575,6 +1578,26 @@ class MetadataService:
         return ServiceResult(pending_status, evidence=latest,
                              detail=detail, scrape_calls=scrape_calls,
                              poll_calls=polls)
+
+    def _accept_metadata(self, row, strm_path, evidence, **counts) -> ServiceResult:
+        episode_id = _episode_id(row)
+        if self.chinese_titles is not None:
+            if _not_due(row, self.now()):
+                return ServiceResult(EpisodeStatus.SCRAPE_PENDING.value, evidence=evidence,
+                                     detail={"reason": "retry_not_due"}, **counts)
+            if self.chinese_titles.reconcile_sidecars(row, strm_path, apply=True) is None:
+                detail = {"reason": "chinese_sidecar_title_unavailable"}
+                _transition_pending(
+                    self.store, episode_id, EpisodeStatus.SCRAPE_PENDING.value, detail,
+                    secrets=self.secrets, extra={"strm_path": strm_path, "next_retry_at": self.now() + self.retry_max_seconds},
+                )
+                return ServiceResult(EpisodeStatus.SCRAPE_PENDING.value, evidence=evidence, detail=detail, **counts)
+        _transition_ready(
+            self.store, episode_id, EpisodeStatus.METADATA_READY.value, evidence.detail,
+            extra={"retry_count": 0, "next_retry_at": None, "last_error": "", "strm_path": strm_path},
+            secrets=self.secrets,
+        )
+        return ServiceResult(EpisodeStatus.METADATA_READY.value, evidence=evidence, detail=evidence.detail, **counts)
 
 
 class LibraryService:
@@ -1597,6 +1620,7 @@ class LibraryService:
         retry_jitter_seconds: float = 0.0,
         retry_random: Callable[[], float] | None = None,
         secrets: Iterable[Any] = (),
+        chinese_titles: Any = None,
     ) -> None:
         self.store = store
         self.emby = emby
@@ -1627,6 +1651,7 @@ class LibraryService:
         self.retry_max_attempts = self.retry.max_attempts
         self.retry_jitter_seconds = self.retry.jitter_seconds
         self.secrets = tuple(secrets)
+        self.chinese_titles = chinese_titles
 
     def advance(self, episode: Any) -> ServiceResult:
         row = _with_retry_settings(_episode_row(self.store, episode), self.retry)
@@ -1698,6 +1723,11 @@ class LibraryService:
             metadata_refresh_required = True
 
         if item:
+            if self.chinese_titles is not None:
+                source = _canonical_strm_path(row, self.mapper, require_persisted=True)
+                titles = self.chinese_titles.reconcile_sidecars(row, source, apply=True) if source else None
+                if titles != (item.get("SeriesName"), item.get("Name")):
+                    return self._reconcile_display_titles(row, item, expected_path, titles)
             detail = {
                 "reason": "emby_exact_episode",
                 "library_id": library_id,
@@ -1831,6 +1861,21 @@ class LibraryService:
         _transition_pending(
             self.store, episode_id, EpisodeStatus.LIBRARY_PENDING.value,
             detail, extra=claim_extra, secrets=self.secrets,
+        )
+        return ServiceResult(EpisodeStatus.LIBRARY_PENDING.value, detail=detail)
+
+    def _reconcile_display_titles(self, row, item, expected_path, titles) -> ServiceResult:
+        if _not_due(row, self.now()):
+            return ServiceResult(EpisodeStatus.LIBRARY_PENDING.value, detail={"reason": "retry_not_due"})
+        detail = {"reason": "emby_chinese_title_pending"}
+        if titles is not None:
+            try:
+                self.emby.reconcile_chinese_titles(item, expected_path, str(row["media_id"]), titles)
+            except Exception as exc:
+                detail = {"reason": "emby_chinese_title_update_failed", "error": _safe_error(exc)}
+        _transition_pending(
+            self.store, _episode_id(row), EpisodeStatus.LIBRARY_PENDING.value, detail, secrets=self.secrets,
+            extra={"next_retry_at": self.now() + self.retry_max_seconds},
         )
         return ServiceResult(EpisodeStatus.LIBRARY_PENDING.value, detail=detail)
 
@@ -2981,17 +3026,19 @@ def _download_infohash(store: Any, row: Mapping[str, Any]) -> str:
     return ""
 
 
-def _selected_candidate_infohash(store: Any, row: Mapping[str, Any]) -> str:
+def _selected_download_candidate(store: Any, row: Mapping[str, Any]) -> Mapping[str, Any]:
     getter = getattr(store, "get_candidates", None)
     if not callable(getter) or row.get("id") is None:
-        return ""
+        return {}
     selected = [
         candidate for candidate in (getter(int(row["id"])) or [])
         if bool(candidate.get("selected"))
     ]
-    if len(selected) != 1:
-        return ""
-    return str(selected[0].get("infohash") or "").strip().lower()
+    return selected[0] if len(selected) == 1 else {}
+
+
+def _selected_candidate_infohash(store: Any, row: Mapping[str, Any]) -> str:
+    return str(_selected_download_candidate(store, row).get("infohash") or "").strip().lower()
 
 
 def _eligible_download_target(

@@ -2,6 +2,24 @@
 
 ## Candidate scoring
 
+V5 `run` and `dry-run` require a release title or source language field that
+explicitly declares Simplified Chinese subtitles (such as 简体, 简日, 简繁, CHS,
+or `zh-Hans`). Mixed releases are eligible when they include Simplified Chinese
+alongside Traditional Chinese or another language. Releases with no clear
+Simplified Chinese subtitle label are excluded. The rule uses release labels
+available before downloading.
+
+V5 requires MKV container evidence in the release title, source metadata, or
+a torrent file list verified against the release's info hash. Non-MKV and
+unknown containers are excluded before a new task is submitted.
+The downloaded video inventory also requires the `.mkv` extension before a
+file can be selected for publication.
+
+Before submitting a new 115 task, V5 checks the selected release again.
+A previously queued selection that fails this check returns to source discovery.
+Tasks already submitted, including attempts that need reconciliation, continue
+through their existing recovery path.
+
 `CandidateSelector` applies hard exclusions before scoring. Validated weights
 cover include/exclude expressions, language, release group, resolution, and
 collection penalties. Explicit non-episode markers (OP, ED, PV, SP, trailers,

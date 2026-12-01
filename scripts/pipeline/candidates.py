@@ -15,6 +15,7 @@ import json
 import math
 import re
 import threading
+import unicodedata
 from typing import Any, Optional
 
 from .models import EpisodeKey, ReviewReason, Subscription
@@ -50,8 +51,27 @@ _TITLE_CODEC_HEVC = re.compile(r"HEVC|H\.?265|X\.?265", re.IGNORECASE)
 _TITLE_CODEC_AVC = re.compile(r"AVC|H\.?264|X\.?264", re.IGNORECASE)
 _TITLE_SUB_BOTH = re.compile(r"简繁")
 _TITLE_SUB_ANY = re.compile(r"简繁|简日|简体|简中|繁體|繁体|简|CHS|CHT|GB")
+_SIMPLIFIED_SUBTITLES = re.compile(
+    r"[简簡][体體中日繁]|[日繁][简簡]|(?<!\w)[简簡](?!\w)|"
+    r"(?<![a-z0-9])(?:chs|sc|gb(?:k|2312|18030)|zh[-_](?:hans|cn)|"
+    r"(?:simplified chinese|chinese simplified))(?![a-z0-9])",
+)
+_GB_SUBTITLE_TAG = re.compile(
+    r"\[\s*gb\s*\]|(?<![a-z0-9])gb(?=_(?:mp4|mkv)\b)|"
+    r"(?<![a-z0-9])(?:gb\s*[/&+_,、-]\s*big[- ]?5|big[- ]?5\s*[/&+_,、-]\s*gb)(?![a-z0-9])",
+)
+_TRADITIONAL_SUBTITLES = re.compile(
+    r"繁[体體中日]|日繁|(?<!\w)繁(?!\w)|"
+    r"(?<![a-z0-9])(?:cht|tc|big[- ]?5|zh[-_](?:hant|tw|hk|mo)|"
+    r"(?:traditional chinese|chinese traditional))(?![a-z0-9])",
+)
+_NO_SIMPLIFIED_SUBTITLES = re.compile(
+    r"(?:[无無]|不含|不[带帶]|[没沒]有)(?:字幕|[简簡][体體中])|[无無]字版",
+)
 _TITLE_CONTAINER_MKV = re.compile(r"MKV", re.IGNORECASE)
 _TITLE_CONTAINER_MP4 = re.compile(r"MP4", re.IGNORECASE)
+_MKV_RELEASE = re.compile(r"(?<![a-z0-9])(?:mkv|matroska)(?![a-z0-9])", re.IGNORECASE)
+_NON_MKV_RELEASE = re.compile(r"(?<![a-z0-9])(?:mp4|m4v|webm|avi|mov)(?![a-z0-9])", re.IGNORECASE)
 # Anime web-source consensus ranking ( Crunchyroll > Bahamut > ABEMA );
 # the source is declared release evidence, and this stable, documented
 # ordering replaces an arbitrary pick when quality fields tie.
@@ -230,6 +250,7 @@ class CandidateInput:
     language: str = ""
     collection: bool = False
     raw: Mapping[str, Any] | None = None
+    container: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,6 +392,8 @@ class CandidateSelector:
         config: Any = None,
         scoring_config: Any = None,
         subscription: Any = None,
+        simplified_only: bool = False,
+        mkv_only: bool = False,
     ) -> None:
         self.store = store
         source = scoring
@@ -382,6 +405,8 @@ class CandidateSelector:
             source = config
         self.weights = _weights(source)
         self.subscription = subscription
+        self.simplified_only = simplified_only
+        self.mkv_only = mkv_only
 
     def score(self, candidate: Any, subscription: Any) -> CandidateScore:
         """Return an explainable score without mutating state."""
@@ -391,6 +416,10 @@ class CandidateSelector:
         title = _text(values.get("title") or values.get("name"))
 
         excluded_reason = _hard_exclusion_reason(values, sub, title)
+        if not excluded_reason:
+            excluded_reason = release_policy_exclusion(
+                values, simplified_only=self.simplified_only, mkv_only=self.mkv_only,
+            )
         zero_components = {
             "include": 0.0,
             "language": 0.0,
@@ -504,17 +533,24 @@ class CandidateSelector:
                     scores=tuple(scores),
                     decision_reason="selected_review_resolution",
                 )
-            self.store.review_duplicate_candidates(
-                resolved_id,
-                {"candidate_ids": [int(row["id"]) for row in rows],
-                 "score": max((score.total for _, score in eligible), default=0.0),
-                 "reason": ReviewReason.DUPLICATE_EPISODE.value},
+            obsolete_source_choice = any(
+                row["id"] == choice and release_policy_exclusion(
+                    row, simplified_only=self.simplified_only, mkv_only=self.mkv_only,
+                )
+                for row in rows
             )
-            return SelectionResult(
-                review_reason=ReviewReason.DUPLICATE_EPISODE,
-                scores=tuple(scores),
-                decision_reason=ReviewReason.DUPLICATE_EPISODE.value,
-            )
+            if not obsolete_source_choice:
+                self.store.review_duplicate_candidates(
+                    resolved_id,
+                    {"candidate_ids": [int(row["id"]) for row in rows],
+                     "score": max((score.total for _, score in eligible), default=0.0),
+                     "reason": ReviewReason.DUPLICATE_EPISODE.value},
+                )
+                return SelectionResult(
+                    review_reason=ReviewReason.DUPLICATE_EPISODE,
+                    scores=tuple(scores),
+                    decision_reason=ReviewReason.DUPLICATE_EPISODE.value,
+                )
         if not eligible:
             self.store.clear_candidate_selection(resolved_id)
             return SelectionResult(
@@ -729,7 +765,7 @@ def _candidate_values(candidate: Any) -> dict[str, Any]:
             for key in (
                 "id", "infohash", "title", "provider", "source_id", "source_url",
                 "published", "season", "episode", "episode_end", "release_group",
-                "resolution", "language", "collection", "raw", "decision",
+                "resolution", "language", "collection", "raw", "decision", "container",
             )
             if hasattr(candidate, key)
         }
@@ -811,6 +847,50 @@ def _hard_exclusion_reason(values: Mapping[str, Any], sub: Mapping[str, Any], ti
             values.get("reason") or values.get("decision_reason")
         ) or "discovery_excluded"
     return ""
+
+
+def simplified_subtitle_exclusion(candidate: Any) -> str:
+    """Require an explicit Simplified Chinese subtitle label, including mixed releases."""
+    values = _candidate_values(candidate)
+    languages = subtitle_language_evidence(values)
+    evidence = "\n".join((_text(values.get("title")), _text(values.get("name")), languages))
+    evidence = unicodedata.normalize("NFKC", evidence).casefold()
+    if _NO_SIMPLIFIED_SUBTITLES.search(evidence):
+        return "simplified_subtitles_unconfirmed"
+    declared_gb = any(
+        marker.casefold() == "gb"
+        for marker in _as_text_values(unicodedata.normalize("NFKC", languages))
+    )
+    if _SIMPLIFIED_SUBTITLES.search(evidence) or _GB_SUBTITLE_TAG.search(evidence) or declared_gb:
+        return ""
+    if _TRADITIONAL_SUBTITLES.search(evidence):
+        return "traditional_subtitles_only"
+    return "simplified_subtitles_unconfirmed"
+
+
+def release_policy_exclusion(candidate: Any, *, simplified_only: bool, mkv_only: bool) -> str:
+    if simplified_only:
+        reason = simplified_subtitle_exclusion(candidate)
+        if reason:
+            return reason
+    if mkv_only:
+        values = _candidate_values(candidate)
+        fields = ("title", "name", "container", "file_format", "format")
+        evidence = unicodedata.normalize("NFKC", "\n".join(_text(values.get(key)) for key in fields))
+        if _NON_MKV_RELEASE.search(evidence):
+            return "non_mkv_container"
+        if not _MKV_RELEASE.search(evidence):
+            return "mkv_container_unconfirmed"
+    return ""
+
+
+def subtitle_language_evidence(values: Mapping[str, Any]) -> str:
+    labels: list[str] = []
+    for field in ("language", "languages", "subtitle_language"):
+        value = values.get(field)
+        items = value if isinstance(value, (list, tuple)) else (value,)
+        labels.extend(_text(item) for item in items if item)
+    return " / ".join(labels)
 
 
 def _include_match(values: Mapping[str, Any], sub: Mapping[str, Any], title: str) -> bool:
